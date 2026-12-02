@@ -9,7 +9,9 @@
  * - Session-persisted selection via pi.appendEntry()
  *
  * API types:
- *   openai-images           — POST /v1/images/generations (OpenAI direct)
+ *   openai-images           — POST /v1/images/generations (OpenAI direct,
+ *                             also the Inference AI Exchange: full-size rules,
+ *                             reference-input edits and receipt pricing)
  *   openai-chat-image       — POST /v1/chat/completions with image output (OpenRouter)
  *   google-generative-ai-image — POST generateContent with responseModalities (Google)
  */
@@ -366,6 +368,112 @@ async function refreshDiscoveryCache(): Promise<void> {
   }
 }
 
+// ── Inference AI Exchange discovery ────────────────────────────────────
+// The exchange (router.inference.ai.exchange) speaks the OpenAI images API,
+// so models come from GET /v1/models?kind=image and ride the openai-images
+// path with Pi's exact registry auth for provider `inference-ai-exchange`.
+// The model cards carry size declarations, per-image prices and
+// `input.image` edit capability; discovery caches them with a 24h TTL.
+
+const EXCHANGE_PROVIDER_ID = "inference-ai-exchange";
+const EXCHANGE_BASE_URL = "https://router.inference.ai.exchange/v1";
+const PROVIDER_ID = EXCHANGE_PROVIDER_ID; // used by resolveProviderConfig / edit gates
+const EXCHANGE_DISCOVERY_TTL_MS = 24 * 60 * 60 * 1000;
+interface ExchangeDiscoveryCache { fetchedAt: number; models: ImageModel[]; editModels?: string[]; prices?: Record<string, number>; sizes?: Record<string, string[]>; }
+
+/** In-memory exchange image models (populated at session_start). */
+let exchangeDiscoveredModels: ImageModel[] = readExchangeDiscoveryCache();
+/** Exchange-only edit capability: model ids whose card declares `input.image`. */
+const exchangeEditModels = new Set<string>(readExchangeDiscoveryCache().editModels ?? []);
+/** Per-image USD price from the card's pricing rows (exact cost per call once settled). */
+const exchangeImagePrices = new Map<string, number>(Object.entries(readExchangeDiscoveryCache().prices ?? {}));
+/** Pixel sizes each card declares → keys of model.id, values of allowed sizes. */
+const exchangeSizeSupport = new Map<string, Set<string>>();
+
+function hydrateExchangeCache(cache: ExchangeDiscoveryCache): void {
+  exchangeDiscoveredModels = cache.models.length > 0 ? cache.models : exchangeDiscoveredModels;
+  exchangeEditModels.clear();
+  for (const id of cache.editModels ?? []) exchangeEditModels.add(id);
+  exchangeImagePrices.clear();
+  for (const [id, usd] of Object.entries(cache.prices ?? {})) exchangeImagePrices.set(id, usd);
+  exchangeSizeSupport.clear();
+  for (const [id, sizes] of Object.entries(cache.sizes ?? {})) exchangeSizeSupport.set(id, new Set(sizes));
+}
+
+function exchangeDiscoveryFile(): string { return join(discoveryCacheDir(), "pi-image-gen-exchange-discovered.json"); }
+
+function readExchangeDiscoveryCache(): ExchangeDiscoveryCache {
+  try {
+    const file = exchangeDiscoveryFile();
+    if (!existsSync(file)) return { fetchedAt: 0, models: [] };
+    const cached = JSON.parse(readFileSync(file, "utf-8")) as ExchangeDiscoveryCache;
+    if (Date.now() - cached.fetchedAt > EXCHANGE_DISCOVERY_TTL_MS) return { fetchedAt: 0, models: [] };
+    return cached;
+  } catch {
+    return { fetchedAt: 0, models: [] };
+  }
+}
+
+/** Refresh the exchange image catalog. Refreshes in-memory and rewrites the
+ *  cache when stale. No key is needed for the public book. */
+async function refreshExchangeDiscovery(force: boolean): Promise<void> {
+  const cached = readExchangeDiscoveryCache();
+  if (!force && cached.models.length > 0) {
+    hydrateExchangeCache(cached);
+    return;
+  }
+  try {
+    const response = await fetch(`${EXCHANGE_BASE_URL}/models?kind=image`, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return;
+    const payload = (await response.json()) as {
+      data?: Array<{
+        id?: string; name?: string; kind?: string; modality?: string;
+        pricing?: Array<{ billable?: string; unit?: string; usd?: number; variant?: { size?: string } }>;
+        parameters?: Record<string, unknown>;
+        image_sizes?: string[];
+      }>;
+    };
+    const models: ImageModel[] = [];
+    const editModels: string[] = [];
+    const prices: Record<string, number> = {};
+    const sizes: Record<string, string[]> = {};
+    for (const entry of payload.data ?? []) {
+      if (entry.kind !== "image_generation") continue; // router/auto cards are not image calls
+      if (!entry.id) continue;
+      const params = entry.parameters ?? {};
+      // Price: per-image rows; the first row without a size variant (or the low
+      // est cost per image when all rows are size-qualified) shapes the cost path.
+      const imageRows = (entry.pricing ?? []).filter(
+        (row) => row.unit === "image" && typeof row.usd === "number",
+      );
+      const price = imageRows.length > 0 ? Math.min(...imageRows.map((row) => row.usd!)) : 0;
+      if (price > 0) prices[entry.id] = price;
+      models.push({
+        id: entry.id,
+        name: entry.name ?? entry.id,
+        provider: PROVIDER_ID,
+        baseUrl: EXCHANGE_BASE_URL,
+        api: "openai-images",
+        cost: price,
+      });
+      if ("input.image" in params) editModels.push(entry.id);
+      if (Array.isArray(entry.image_sizes) && entry.image_sizes.length > 0) {
+        sizes[entry.id] = entry.image_sizes;
+      }
+    }
+    if (models.length === 0) return; // keep the previous catalog, don't write empty
+    const cache: ExchangeDiscoveryCache = { fetchedAt: Date.now(), models, editModels, prices, sizes };
+    await mkdir(discoveryCacheDir(), { recursive: true });
+    await writeFile(exchangeDiscoveryFile(), JSON.stringify(cache, null, 2));
+    hydrateExchangeCache(cache);
+  } catch {
+    // Catalog stays at the last good state.
+  }
+}
+
 /** Read image models from the settings file's providers section. */
 function getSettingsImageModels(config: ExtensionConfig): ImageModel[] {
   if (!config.providers) return [];
@@ -400,8 +508,14 @@ function getAllModels(config: ExtensionConfig): ImageModel[] {
     models.set(`${m.provider}/${m.id}`, m);
   }
 
-  // 2. Runtime-discovered models
+  // 2. Runtime-discovered models (OpenRouter)
   for (const m of discoveredModels) {
+    models.set(`${m.provider}/${m.id}`, m);
+  }
+
+  // 2b. Inference AI Exchange — live `GET /v1/models?kind=image` catalog,
+  //     refreshed on session_start and kept in its own cache file.
+  for (const m of exchangeDiscoveredModels) {
     models.set(`${m.provider}/${m.id}`, m);
   }
 
@@ -429,6 +543,10 @@ function parseDataUrl(dataUrl: string): { mimeType: string; buffer: Buffer } {
 
 /** Whether a model accepts an input/reference image (image editing). */
 function modelSupportsInputReferences(model: ImageModel): boolean {
+  if (model.provider === PROVIDER_ID) {
+    // From the model card's `parameters.input.image` on discovery.
+    return exchangeEditModels.has(model.id);
+  }
   if (model.provider === "openrouter") {
     // Capabilities discovered from GET /api/v1/images/models
     return inputRefSupport.get(model.id) === true;
@@ -520,8 +638,22 @@ async function resolveProviderConfig(
   ctx: ExtensionContext,
   config: ExtensionConfig,
 ): Promise<ProviderConfig> {
+  const isExchange = imageModel.provider === PROVIDER_ID;
   // Resolution order: Pi's ModelRegistry → settings providers → models.json providers
   let apiKey = await ctx.modelRegistry.getApiKeyForProvider(imageModel.provider);
+  if (isExchange) {
+    // The exchange provider is registered by pi-inference-exchange at session
+    // start; its image models never live in models.json, so the literal-import
+    // fallback below is deliberately skipped — an empty or stale models.json
+    // literal here can shadow a correct /login or pin the wrong workspace's
+    // spend key. Auth comes from pi's normal chain (auth.json → env).
+    if (!apiKey) {
+      throw new Error(
+        `No API key for provider "${PROVIDER_ID}". Run /login and store an exchange key, or export ARCHITECT_API_KEY.`,
+      );
+    }
+    return { apiKey, baseUrl: EXCHANGE_BASE_URL };
+  }
   if (!apiKey) {
     apiKey = config.providers?.[imageModel.provider]?.apiKey;
   }
@@ -634,6 +766,84 @@ async function generateViaOpenAIImages(
   if (!result.data[0]?.b64_json) throw new Error("OpenAI returned no image data");
 
   return { data: result.data[0].b64_json, mimeType: "image/png", billedCost: model.cost > 0 ? model.cost : undefined };
+}
+
+/** OpenAI /v1/images/generations via the Inference AI Exchange.
+ *
+ * Differences from the plain OpenAI path that matter on this endpoint:
+ * - `size` qualifies only when the model card declared it; sending a size the
+ *   card lacks is a 400. `aspect_ratio` + `resolution` are exchange-local
+ *   routing fields the docs guarantee to accept on every call, so fall back to
+ *   them whenever the pixel size the tool asked for is not declared.
+ * - The response carries an `exchange` block with the settled charge; prefer it
+ *   over the card's per-image price so usage entries match the receipt.
+ * - References ride `input_references` (data URLs) and may be sent on this
+ *   route directly.
+ */
+async function generateViaExchangeImages(
+  config: ProviderConfig,
+  model: ImageModel,
+  prompt: string,
+  aspectRatio: string,
+  resolution: string,
+  signal?: AbortSignal,
+  inputImages?: string[],
+): Promise<GeneratedImage> {
+  const body: Record<string, unknown> = { model: model.id, prompt, n: 1, response_format: "b64_json" };
+
+  const requestedSize = OPENAI_SIZES[aspectRatio];
+  if (requestedSize && exchangeSupportsSize(model.id, requestedSize)) {
+    body.size = requestedSize;
+  } else {
+    // Exchange routing fields: the exchange resolves a declared pixel size.
+    if (aspectRatio && aspectRatio !== "1:1") body.aspect_ratio = aspectRatio;
+    const tier = { "1K": "1K", "2K": "2K", "4K": "4K" }[resolution];
+    if (tier) body.resolution = tier;
+  }
+
+  if (inputImages && inputImages.length > 0) {
+    body.input_references = inputImages.map((dataUrl) => ({ type: "image", url: dataUrl }));
+  }
+
+  const response = await fetch(`${config.baseUrl}/images/generations`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Exchange image generation failed (${response.status}): ${errorText}`);
+  }
+
+  const result = (await response.json()) as {
+    data?: Array<{ b64_json?: string; url?: string; }>; // eslint-disable-line
+    exchange?: { charge?: { total_usd?: number; split?: Record<string, unknown> } };
+  };
+  const first = result.data?.[0];
+  if (!first?.b64_json && !first?.url) throw new Error("Exchange returned no image data");
+
+  const receiptCost = result.exchange?.charge?.total_usd;
+  const billed = typeof receiptCost === "number" && receiptCost >= 0
+    ? receiptCost
+    : exchangeImagePrices.get(model.id);
+
+  if (first.b64_json) {
+    return { data: first.b64_json, mimeType: "image/png", billedCost: billed };
+  }
+  // url form: download it; exchanges may hand back a temporary URL.
+  const asset = await fetch(first.url!, { signal });
+  if (!asset.ok) throw new Error(`Exchange image download failed (${asset.status})`);
+  const bytes = Buffer.from(await asset.arrayBuffer());
+  const mimeType = (asset.headers.get("content-type") || "image/png").split(";")[0];
+  return { data: bytes.toString("base64"), mimeType, billedCost: billed };
+}
+
+/** Whether the model card declares this pixel size (checked at discovery). */
+function exchangeSupportsSize(modelId: string, size: string): boolean {
+  const declared = exchangeSizeSupport.get(modelId);
+  return declared ? declared.has(size) : false; // unknown → use routing fields
 }
 
 /** OpenAI /v1/images/edits (multipart) — edits existing images from a prompt. */
@@ -884,6 +1094,13 @@ async function generateImage(
   // Editing path: route by provider to an endpoint that accepts input images
   if (inputImages && inputImages.length > 0) {
     switch (model.provider) {
+      case PROVIDER_ID:
+        // The exchange accepts reference images on BOTH routes (/images/edits
+        // exists for OpenAI-shaped clients; input_references is the native way).
+        // The generations route admits every model card, not only edit-declared
+        // ones, so use it for references and resurface exchange 400s verbatim
+        // (they carry candidacy reasons).
+        return generateViaExchangeImages(config, model, prompt, aspectRatio, imageSize, signal, inputImages);
       case "openrouter":
         // Unified Image API (input_references); works for models that reject
         // chat/completions too (e.g. meta/muse-image)
@@ -902,6 +1119,11 @@ async function generateImage(
 
   switch (model.api) {
     case "openai-images":
+      if (model.provider === PROVIDER_ID) {
+        // Exchange-specific: native aspect_ratio/resolution routing (never a
+        // rejected pixel size) with the receipt charge as the billed cost.
+        return generateViaExchangeImages(config, model, prompt, aspectRatio, imageSize, signal);
+      }
       return generateViaOpenAIImages(config, model, prompt, aspectRatio, quality, signal);
     case "openai-chat-image":
       return generateViaChatImage(config, model, prompt, aspectRatio, imageSize, signal);
@@ -1005,7 +1227,7 @@ const TOOL_PARAMS = Type.Object({
     description: "Aspect ratio: 1:1 (default), 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9.",
   })),
   imageSize: Type.Optional(Type.String({
-    description: "Image resolution: 1K (1024x1024, default), 2K, 4K. OpenRouter models only.",
+    description: "Image resolution: 1K (default), 2K, 4K. 2K/4K need models that offer those tiers.",
   })),
   quality: Type.Optional(Type.String({
     description: "Image quality: auto (default), low, medium, high. OpenAI direct only.",
@@ -1248,6 +1470,9 @@ export default function piImageGen(pi: ExtensionAPI) {
 
     // Runtime discovery — non-blocking, updates cache for this + future sessions
     refreshDiscoveryCache().catch(() => {});
+    // Exchange image catalog — behind warranty after the first cached load;
+    // a stale catalog would hide models added after the last cache write.
+    refreshExchangeDiscovery(false).catch(() => {});
   });
 
   // ── /image-model command ──
