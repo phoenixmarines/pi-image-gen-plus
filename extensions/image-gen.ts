@@ -873,7 +873,9 @@ async function generateViaExchangeImages(
     // that keep content. Profile/preset rules widen on request (only guardrails
     // cannot), and this is the exact documented refusal text — so retry once
     // with retention opted-in, transparent about weakening it for this call.
-    if (!inputImages?.length && response.status === 503 && /retention rule is `none`/.test(errorText)) {
+    // Applies to edits too: the `none` default comes from the exchange layer
+    // for images, not from a user guardrail.
+    if (response.status === 503 && /retention rule is `none`/.test(errorText)) {
       const relaxed: Record<string, unknown> = { ...body };
       relaxed.exchange = { ...(body.exchange as object | undefined), privacy: { retention: "allowed" } };
       const retry = await fetch(`${config.baseUrl}/images/generations`, {
